@@ -714,7 +714,7 @@ async function startPassiveScan(ctx: Ctx, url: string): Promise<void> {
 }
 
 async function handleAiChat(ctx: Ctx, text: string): Promise<void> {
-  if (!selectProvider(ctx.env)) return reply(ctx, "مدل AI هنوز پیکربندی نشده است (Workers AI روی اکانت دوم، یا AI_API_KEY/AI_BASE_URL/AI_MODEL). Muse API عمومی برای این ربات فرض نشده؛ تحلیل‌های قطعی بدون مدل هم کار می‌کنن.");
+  if (!selectProvider(ctx.env)) return reply(ctx, "مدل AI هنوز پیکربندی نشده است (Workers AI روی Cloudflare account، یا AI_API_KEY/AI_BASE_URL/AI_MODEL). تحلیل‌های قطعی بدون مدل هم کار می‌کنن.");
   const q = await quotaCheck(ctx.env, "ai-chat");
   if (!q.ok) return reply(ctx, `🆓 سقف رایگان چت امروز پر شده (${q.used}/${q.cap})؛ اسکن و تحلیل فایل هنوز کار می‌کنه.`);
   await quotaRecord(ctx.env, "ai-chat");

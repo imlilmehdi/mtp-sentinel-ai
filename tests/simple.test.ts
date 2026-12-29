@@ -4,7 +4,7 @@ import { simpleScanReport, simpleFileReport, wantsTechnical, wantsSimple } from 
 import { scanReportMarkdown } from "../src/reports/report.ts";
 
 const scan = {
-  target: "https://www.mahditorkamanpari.ir/", status: 200, https: true,
+  target: "https://example.com/", status: 200, https: true,
   technologies: [], note: "note",
   findings: [
     { title: "HSTS وجود ندارد", severity: "medium" as const, cwe: "CWE-319", evidence: "x", remediation: "y" },
