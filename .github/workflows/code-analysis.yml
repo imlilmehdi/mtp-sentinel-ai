@@ -85,14 +85,14 @@ jobs:
           fi
           semgrep --version
 
-      # --metrics=off: no telemetry. --config auto pulls free registry rules
+      # --metrics=off: no telemetry. --config p/default pulls free registry rules
       # for the detected languages; no Semgrep Cloud account/token is used.
       # Exit code: 0 = clean, 1 = findings (because of --error), >1 = error.
       - name: Semgrep
         shell: bash
         run: |
           set +e
-          semgrep scan --config auto --metrics=off --error \
+          semgrep scan --config p/default --metrics=off --error \
             --exclude node_modules --exclude dist --exclude reports \
             --json --output reports/semgrep.json .
           echo $? > reports/semgrep.exit
