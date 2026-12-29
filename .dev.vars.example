@@ -1,0 +1,16 @@
+# Copy to .dev.vars locally / set as Worker secrets in production. Never commit real values.
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_WEBHOOK_SECRET=
+ADMIN_TELEGRAM_IDS=
+# Optional external LLM (otherwise Workers AI binding is used)
+AI_API_KEY=
+AI_BASE_URL=
+AI_MODEL=
+WORKERS_AI_MODEL=@cf/google/gemma-4-26b-a4b-it
+# Isolated runner (optional). BOTH must be set or runner-backed tools honestly
+# report as unavailable. RUNNER_AUTH_SECRET is accepted as a legacy alias.
+RUNNER_API_URL=
+RUNNER_API_SECRET=
+# GitHub Actions deep analysis (optional; private repo stays private)
+GITHUB_REPO=
+GITHUB_TOKEN=
