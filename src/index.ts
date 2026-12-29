@@ -28,6 +28,7 @@ import { collectUpdates, digestText, criticalAlertText } from "./security-update
 import { quotaCheck, quotaRecord, quotaText } from "./quota.ts";
 import { addLearning, skillsText, benchmarkText, trainingText } from "./learning.ts";
 import { signJobToken } from "./security/job-token.ts";
+import { dispatchCodeAnalysis, dispatchApkAnalysis, githubRepo } from "./github.ts";
 
 export { SessionDO } from "./storage/session.ts";
 
@@ -644,10 +645,21 @@ async function handleCommand(ctx: Ctx, command: string, args: string): Promise<v
         ...rows.map((a) => `• ${a.at.slice(0, 16).replace("T", " ")} [${a.action}] ${a.detail.slice(0, 100)}`),
       ].join("\n"));
     }
-    case "code":
-      return reply(ctx, "💻 تحلیل کد: فایل ZIP یا کد رو همینجا آپلود کن، خودم تحلیلش می‌کنم (راز هاردکد، eval، SQLi/XSS احتمالی، وابستگی‌ها با OSV). تحلیل عمیق Semgrep/Trivy/Gitleaks/Bandit/ESLint توی GitHub Actions آماده‌ست و به ریپوی گیت‌هاب نیاز داره؛ کد خصوصی رو عمومی نمی‌کنم.");
-    case "apk":
-      return reply(ctx, "📱 تحلیل APK: فایل APK رو آپلود کن، خودم چک می‌کنم (مجوزها، کامپوننت exported، راز هاردکد، ترکر، WebView). JADX/APKTool عمیق توی GitHub Actions آماده‌ست؛ MobSF سنگینه و روی Free نیست.");
+    case "code": {
+      if (/deep|عمیق|github|گیت/.test(args)) {
+        const r = await dispatchCodeAnalysis(ctx.env);
+        return reply(ctx, r.ok ? `💻 تحلیل عمیق کد توی GitHub Actions شروع شد مهدی 🛡️\nریپو: ${r.repo} (خصوصی)\nنتیجه: ${r.url}` : `⛔ تحلیل عمیق شروع نشد: سکرت GITHUB_TOKEN روی Worker نیست. ریپو وصله (${r.repo})؛ توکن رو توی داشبورد کلادفلر به‌صورت Secret با اسم GITHUB_TOKEN بذار.`);
+      }
+      return reply(ctx, "💻 تحلیل کد: فایل ZIP یا کد رو همینجا آپلود کن، خودم تحلیلش می‌کنم. برای تحلیل عمیق Semgrep/Trivy/Gitleaks روی ریپوی خصوصی گیت‌هاب بگو: /code deep");
+    }
+    case "apk": {
+      const runId = (args.match(/\d{5,}/) || [])[0];
+      if (runId) {
+        const r = await dispatchApkAnalysis(ctx.env, runId);
+        return reply(ctx, r.ok ? `📱 تحلیل عمیق APK (JADX/APKTool) توی GitHub Actions شروع شد 🛡️\nنتیجه: ${r.url}` : `⛔ شروع نشد: سکرت GITHUB_TOKEN روی Worker نیست یا ورودی کامل نیست. ریپو: ${r.repo}`);
+      }
+      return reply(ctx, "📱 تحلیل APK: فایل APK رو آپلود کن، خودم چک می‌کنم. تحلیل عمیق JADX/APKTool توی GitHub Actions روی ریپوی خصوصی وصله و با شناسه اجرای حاوی فایل APK اجرا می‌شه: /apk <run_id>");
+    }
     case "ctf":
       return reply(ctx, await selfSolveDaily(ctx.env));
     case "training":
