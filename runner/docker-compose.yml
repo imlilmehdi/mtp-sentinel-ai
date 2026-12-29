@@ -1,0 +1,60 @@
+# MTP Sentinel runner — hardened single-service compose.
+# Usage: cp .env.example .env (set a strong RUNNER_AUTH_SECRET), then
+#   docker compose up -d --build
+# The API binds to 127.0.0.1 on the host ONLY. Put a TLS reverse proxy /
+# Cloudflare Tunnel in front if the Worker must reach it remotely; never
+# expose 8787 directly to the internet.
+services:
+  runner:
+    build: .
+    image: mtp-sentinel-runner:0.1.0
+    restart: unless-stopped
+    environment:
+      RUNNER_AUTH_SECRET: "${RUNNER_AUTH_SECRET:?set RUNNER_AUTH_SECRET in .env (min 32 chars)}"
+      PORT: "8787"
+      HOST: "0.0.0.0"
+      RUNNER_WORKSPACE_ROOT: "/tmp/runner-jobs"
+      RUNNER_MAX_CONCURRENT: "2"
+    ports:
+      - "127.0.0.1:8787:8787"
+    # --- hardening ---
+    read_only: true
+    tmpfs:
+      # Per-job workspaces + tool caches. exec is needed for extracted APK
+      # helpers / node native bits; nosuid+nodev still apply.
+      - /tmp:rw,exec,nosuid,nodev,size=2g
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Resource limits (tune to host; jadx/apktool are the hungry ones).
+    mem_limit: 2g
+    memswap_limit: 2g
+    cpus: 2.0
+    pids_limit: 256
+    ulimits:
+      nofile:
+        soft: 1024
+        hard: 4096
+      nproc: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - runner-egress
+
+networks:
+  runner-egress:
+    driver: bridge
+    # NETWORK POLICY (important, read README "Network policy"):
+    # Scanners (nmap/nikto/nuclei/screenshot) need outbound internet, so this
+    # network is NOT internal. The app blocks private/reserved targets and
+    # re-checks DNS, but DNS-rebinding TOCTOU means the real backstop is a
+    # host/cloud egress firewall that DROPS traffic from this container to:
+    #   10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8,
+    #   169.254.0.0/16 (cloud metadata), 100.64.0.0/10, ::1, fc00::/7, fe80::/10
+    # and rate-limits the rest. If you only run code/APK/static jobs, set
+    # `internal: true` below to cut egress entirely for that deployment.
+    # internal: true

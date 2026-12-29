@@ -1,0 +1,18 @@
+CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, telegram_id INTEGER UNIQUE NOT NULL, username TEXT, created_at TEXT DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS user_settings (telegram_id INTEGER PRIMARY KEY, model TEXT, language TEXT DEFAULT 'fa');
+CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, owner_telegram_id INTEGER NOT NULL, name TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS project_files (id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id), r2_key TEXT NOT NULL, kind TEXT, size INTEGER, created_at TEXT DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, owner_telegram_id INTEGER NOT NULL, project_id TEXT, created_at TEXT DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, conversation_id TEXT REFERENCES conversations(id), role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, owner_telegram_id INTEGER NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, input TEXT, result TEXT, created_at TEXT DEFAULT (datetime('now')), updated_at TEXT DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS job_steps (id TEXT PRIMARY KEY, job_id TEXT REFERENCES jobs(id), step TEXT NOT NULL, status TEXT NOT NULL, detail TEXT);
+CREATE TABLE IF NOT EXISTS tool_executions (id TEXT PRIMARY KEY, job_id TEXT REFERENCES jobs(id), tool TEXT NOT NULL, status TEXT NOT NULL, output TEXT, created_at TEXT DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS scan_targets (id TEXT PRIMARY KEY, owner_telegram_id INTEGER NOT NULL, url TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS scan_authorizations (id TEXT PRIMARY KEY, target_id TEXT REFERENCES scan_targets(id), scope TEXT NOT NULL, confirmed_at TEXT DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS security_findings (id TEXT PRIMARY KEY, job_id TEXT REFERENCES jobs(id), title TEXT NOT NULL, severity TEXT NOT NULL, evidence TEXT, remediation TEXT, cwe TEXT);
+CREATE TABLE IF NOT EXISTS reports (id TEXT PRIMARY KEY, job_id TEXT REFERENCES jobs(id), r2_key TEXT, markdown TEXT, created_at TEXT DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS audit_logs (id TEXT PRIMARY KEY, telegram_id INTEGER, action TEXT NOT NULL, detail TEXT, created_at TEXT DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS api_usage (id TEXT PRIMARY KEY, telegram_id INTEGER, provider TEXT, tokens INTEGER, created_at TEXT DEFAULT (datetime('now')));
+CREATE INDEX IF NOT EXISTS idx_jobs_owner ON jobs(owner_telegram_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_projects_owner ON projects(owner_telegram_id);
+CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_logs(telegram_id, created_at);

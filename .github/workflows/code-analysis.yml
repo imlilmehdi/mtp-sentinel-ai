@@ -1,0 +1,261 @@
+# Static code analysis for THIS repository only.
+# Tools: Semgrep, Trivy (vuln+misconfig), Gitleaks (redacted), Bandit (only if
+# Python files exist), ESLint (only if an ESLint config/dependency exists).
+# No secrets are needed or referenced. No target outside this repo is scanned.
+# Reports are uploaded as a short-lived artifact; nothing is published.
+# See docs/ZERO_COST.md for the private-repo minute/storage budget and
+# docs/SECURITY.md for why reports must be treated as sensitive.
+name: code-analysis
+
+"on":
+  push:
+    branches: [main, master]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+  workflow_dispatch:
+    inputs:
+      fail_on_findings:
+        description: "Fail the run if any scanner reports findings (leaked secrets and tool errors always fail)"
+        type: boolean
+        required: false
+        default: false
+
+# Least privilege: read the code, nothing else. No SARIF/code-scanning upload
+# (that would need security-events: write); reports stay in artifacts.
+permissions:
+  contents: read
+
+# One run per ref; a newer push cancels the older analysis to save minutes.
+concurrency:
+  group: code-analysis-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    # Standard GitHub-hosted runner only (larger runners are billed even on
+    # public repos). Single sequential job: parallel jobs would repeat setup
+    # and burn more private-repo minutes.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout (full history for Gitleaks)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect stacks
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          if find . -path ./node_modules -prune -o -name '*.py' -print | grep -q .; then
+            echo "has_python=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_python=false" >> "$GITHUB_OUTPUT"
+            echo "No Python files: Bandit will be skipped." | tee reports/bandit-skipped.txt
+          fi
+          if ls eslint.config.* .eslintrc* >/dev/null 2>&1 || grep -qs '"eslint"' package.json; then
+            echo "has_eslint=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_eslint=false" >> "$GITHUB_OUTPUT"
+            echo "No ESLint config or dependency: ESLint will be skipped (not installed ad hoc)." \
+              | tee reports/eslint-skipped.txt
+          fi
+
+      - name: Set up Python (Semgrep, Bandit)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # TODO(supply-chain): pin exact versions (and hashes) once chosen;
+      # unpinned installs are a known, documented risk in docs/SECURITY.md.
+      - name: Install Semgrep (+ Bandit if Python present)
+        shell: bash
+        env:
+          HAS_PYTHON: ${{ steps.detect.outputs.has_python }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_PYTHON" = "true" ]; then
+            python -m pip install --disable-pip-version-check --quiet semgrep bandit
+          else
+            python -m pip install --disable-pip-version-check --quiet semgrep
+          fi
+          semgrep --version
+
+      # --metrics=off: no telemetry. --config auto pulls free registry rules
+      # for the detected languages; no Semgrep Cloud account/token is used.
+      # Exit code: 0 = clean, 1 = findings (because of --error), >1 = error.
+      - name: Semgrep
+        shell: bash
+        run: |
+          set +e
+          semgrep scan --config auto --metrics=off --error \
+            --exclude node_modules --exclude dist --exclude reports \
+            --json --output reports/semgrep.json .
+          echo $? > reports/semgrep.exit
+
+      # Trivy secret scanning is deliberately OFF: Gitleaks covers secrets
+      # with --redact, so no secret value lands in an artifact.
+      # --exit-code 0: findings are counted from the JSON, not the exit code;
+      # a non-zero exit therefore means the tool itself failed.
+      # TODO(supply-chain): pin the image by digest instead of :latest.
+      - name: "Trivy (filesystem: vulnerabilities + misconfigurations)"
+        shell: bash
+        run: |
+          set +e
+          docker run --rm -v "$PWD:/repo" -w /repo aquasec/trivy:latest fs \
+            --scanners vuln,misconfig \
+            --skip-dirs node_modules --skip-dirs dist --skip-dirs reports \
+            --format json --output reports/trivy.json --exit-code 0 .
+          echo $? > reports/trivy.exit
+
+      # --redact: secret values never appear in the report.
+      # --exit-code 2: leaks are distinguishable from tool errors (exit 1).
+      # TODO(supply-chain): pin the image by digest instead of :latest.
+      - name: Gitleaks (full history, redacted)
+        shell: bash
+        run: |
+          set +e
+          docker run --rm -v "$PWD:/repo" -w /repo ghcr.io/gitleaks/gitleaks:latest \
+            detect --source /repo --redact --exit-code 2 \
+            --report-format json --report-path reports/gitleaks.json
+          echo $? > reports/gitleaks.exit
+
+      - name: Bandit (Python only)
+        if: steps.detect.outputs.has_python == 'true'
+        shell: bash
+        run: |
+          set +e
+          bandit -r . -x ./node_modules,./dist,./reports \
+            -f json -o reports/bandit.json
+          echo $? > reports/bandit.exit
+
+      - name: Set up Node (ESLint only)
+        if: steps.detect.outputs.has_eslint == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # --ignore-scripts: installing dependencies must not execute their code.
+      # --no-install: never fetch an undeclared ESLint from the network.
+      - name: ESLint (only if configured)
+        if: steps.detect.outputs.has_eslint == 'true'
+        shell: bash
+        run: |
+          set +e
+          if [ -f package-lock.json ]; then
+            npm ci --ignore-scripts --no-audit --no-fund
+          fi
+          npx --no-install eslint . --format json --output-file reports/eslint.json
+          echo $? > reports/eslint.exit
+
+      - name: Summarize findings
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          R = pathlib.Path("reports")
+
+          def load(name):
+              try:
+                  return json.loads((R / name).read_text())
+              except Exception:
+                  return None
+
+          def exit_code(name):
+              try:
+                  return int((R / name).read_text().strip())
+              except Exception:
+                  return None
+
+          semgrep = load("semgrep.json")
+          trivy = load("trivy.json")
+          gitleaks = load("gitleaks.json")
+          bandit = load("bandit.json")
+          eslint = load("eslint.json")
+
+          trivy_count = None
+          if isinstance(trivy, dict):
+              trivy_count = sum(
+                  len(r.get("Vulnerabilities") or []) + len(r.get("Misconfigurations") or [])
+                  for r in trivy.get("Results") or []
+              )
+
+          counts = {
+              "semgrep": len(semgrep.get("results") or []) if isinstance(semgrep, dict) else None,
+              "trivy": trivy_count,
+              "gitleaks": len(gitleaks) if isinstance(gitleaks, list) else None,
+              "bandit": len(bandit.get("results") or []) if isinstance(bandit, dict) else None,
+              "eslint": (
+                  sum(f.get("errorCount", 0) + f.get("warningCount", 0) for f in eslint)
+                  if isinstance(eslint, list) else None
+              ),
+          }
+          exits = {t: exit_code(f"{t}.exit") for t in counts}
+          (R / "counts.json").write_text(json.dumps({"counts": counts, "exits": exits}, indent=2))
+
+          lines = ["## Code analysis summary", "",
+                   "| Tool | Findings | Exit |", "|---|---|---|"]
+          for tool, count in counts.items():
+              shown = "skipped / no report" if count is None else str(count)
+              lines.append(f"| {tool} | {shown} | {exits[tool]} |")
+          lines += ["",
+                    "Reports are in the run artifact (short retention). They can contain "
+                    "code snippets: treat them as sensitive, especially on a private repo. "
+                    "Gitleaks output is redacted; secret values are never included."]
+          summary = "\n".join(lines) + "\n"
+          (R / "SUMMARY.md").write_text(summary)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write(summary)
+          print(summary)
+          PY
+
+      - name: Upload reports artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: code-analysis-${{ github.run_id }}
+          path: reports/
+          if-no-files-found: warn
+          # Short retention protects the 500 MB free artifact storage on
+          # private repos (see docs/ZERO_COST.md). Download what you need.
+          retention-days: 14
+
+      # Gate runs AFTER the artifact upload so reports survive a red run.
+      # Leaked secrets (gitleaks exit 2) and tool errors always fail;
+      # ordinary findings fail only when fail_on_findings=true was requested.
+      - name: Gate
+        if: always()
+        shell: bash
+        env:
+          FAIL_ON_FINDINGS: ${{ inputs.fail_on_findings || false }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, sys
+          data = json.loads(pathlib.Path("reports/counts.json").read_text())
+          counts, exits = data["counts"], data["exits"]
+          fail = False
+          if exits.get("gitleaks") == 2:
+              print("::error::Gitleaks found leaked secret(s). Rotate them; "
+                    "removing the file is not enough (history). See docs/SECURITY.md.")
+              fail = True
+          # Tool errors: semgrep/bandit >1, eslint >1, trivy/gitleaks ==1.
+          for tool in ("semgrep", "bandit", "eslint"):
+              if exits.get(tool) is not None and exits[tool] > 1:
+                  print(f"::error::{tool} failed to run (exit {exits[tool]}).")
+                  fail = True
+          for tool in ("trivy", "gitleaks"):
+              if exits.get(tool) == 1:
+                  print(f"::error::{tool} failed to run (exit 1).")
+                  fail = True
+          if os.environ.get("FAIL_ON_FINDINGS") == "true":
+              found = {t: c for t, c in counts.items() if c}
+              if found:
+                  print(f"::error::Findings present and fail_on_findings=true: {found}")
+                  fail = True
+          sys.exit(1 if fail else 0)
+          PY

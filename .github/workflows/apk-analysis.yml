@@ -1,0 +1,291 @@
+# Static APK analysis (JADX + APKTool) for an APK the owner already placed in
+# a GitHub Actions artifact of THIS repository. Static only: the APK is never
+# installed, executed, or emulated, and no network target is scanned.
+#
+# IMPORTANT PLACEHOLDER / honest limitation:
+#   workflow_dispatch has NO file-upload input type on GitHub. There is no
+#   "attach an APK" button, and this workflow deliberately does NOT accept an
+#   arbitrary URL (that would be an SSRF / malware-fetch / public-target
+#   scanning hole) and does NOT read an APK committed to git (repo bloat,
+#   malware in history, accidental exposure if the repo ever goes public).
+#   So the input contract is: source_run_id + artifact_name of a PREVIOUS run
+#   in this same repo whose artifact contains exactly one .apk.
+#   Producing that artifact is NOT implemented yet (a trusted uploader, e.g.
+#   the isolated runner or a future owner-only workflow, must create it).
+#   Until then this workflow is a safe, ready-to-wire skeleton, not an
+#   end-to-end upload feature. See docs/DEPLOYMENT.md and docs/SECURITY.md.
+#
+# Triggers:
+#   - workflow_dispatch: owner runs it manually (UI or `gh workflow run`).
+#   - repository_dispatch (event_type: apk-analysis): owner automation sends
+#     client_payload {source_run_id, artifact_name, include_decompiled}.
+#     This needs a token with write access to the repo; treat that token as
+#     a high-value secret (fine-grained, this repo only, short expiry) or
+#     simply do not use this trigger. No token is stored in this repo.
+name: apk-analysis
+
+"on":
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: "Run ID in THIS repo whose artifact contains the APK (placeholder input: no direct file upload exists)"
+        type: string
+        required: true
+      artifact_name:
+        description: "Name of the artifact in that run containing exactly one .apk"
+        type: string
+        required: false
+        default: apk-input
+      include_decompiled:
+        description: "Also upload full decompiled output (large, sensitive; default: summary + manifest only)"
+        type: boolean
+        required: false
+        default: false
+  repository_dispatch:
+    types: [apk-analysis]
+
+# Least privilege: only read artifacts from other runs of this repo.
+# No checkout is performed, so contents access is not granted at all.
+permissions:
+  actions: read
+
+# One APK analysis at a time; do not cancel a running one (queued runs beyond
+# one pending run are dropped by GitHub, which is acceptable here).
+concurrency:
+  group: apk-analysis
+  cancel-in-progress: false
+
+jobs:
+  analyze-apk:
+    # Owner only. Collaborators with write access could otherwise dispatch
+    # this; repository_dispatch likewise only proceeds for the owner actor.
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Inputs are passed via env, never interpolated into shell commands
+      # (script-injection guard), and are regex-validated below.
+      SOURCE_RUN_ID: ${{ inputs.source_run_id || github.event.client_payload.source_run_id }}
+      ARTIFACT_NAME: ${{ inputs.artifact_name || github.event.client_payload.artifact_name || 'apk-input' }}
+      INCLUDE_DECOMPILED: ${{ inputs.include_decompiled || github.event.client_payload.include_decompiled || false }}
+      JADX_VERSION: "1.5.7"
+      APKTOOL_VERSION: "3.0.3"
+      MAX_APK_BYTES: "209715200" # 200 MiB hard cap (free artifact storage is 500 MB total)
+    steps:
+      - name: Validate inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "$SOURCE_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::source_run_id must be the numeric ID of a previous run in this repo."
+            echo "workflow_dispatch cannot upload a file; the APK must already exist as an"
+            echo "artifact of that run. URL inputs and committed APKs are deliberately unsupported."
+            exit 1
+          fi
+          if ! [[ "$ARTIFACT_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$ARTIFACT_NAME" == *".."* ]]; then
+            echo "::error::artifact_name contains illegal characters."
+            exit 1
+          fi
+          mkdir -p reports work out
+
+      - name: Download APK artifact from source run
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: input-apk
+          run-id: ${{ env.SOURCE_RUN_ID }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Validate before any decompiler touches the file: exactly one APK,
+      # size cap, real ZIP, no path-traversal entries, zip-bomb guards,
+      # AndroidManifest.xml + classes*.dex present. Records SHA-256.
+      - name: Validate APK (static checks only, never executed)
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, shutil, sys, zipfile
+
+          apks = sorted(pathlib.Path("input-apk").rglob("*.apk"))
+          if len(apks) != 1:
+              sys.exit(f"::error::Expected exactly one .apk in the artifact, found {len(apks)}.")
+          apk = apks[0]
+          size = apk.stat().st_size
+          cap = int(os.environ["MAX_APK_BYTES"])
+          if size > cap:
+              sys.exit(f"::error::APK is {size} bytes, over the {cap}-byte cap.")
+          if not zipfile.is_zipfile(apk):
+              sys.exit("::error::File is not a ZIP/APK archive.")
+          with zipfile.ZipFile(apk) as zf:
+              infos = zf.infolist()
+              if len(infos) > 100_000:
+                  sys.exit("::error::Too many ZIP entries.")
+              total_uncompressed = sum(i.file_size for i in infos)
+              if total_uncompressed > 2 * 1024**3:
+                  sys.exit("::error::Uncompressed size over 2 GiB (zip-bomb guard).")
+              names = [i.filename for i in infos]
+              for n in names:
+                  parts = n.replace("\\", "/").split("/")
+                  if n.startswith(("/", "\\")) or ".." in parts or (len(n) > 1 and n[1] == ":"):
+                      sys.exit(f"::error::Unsafe ZIP entry path: {n!r}")
+              if "AndroidManifest.xml" not in names:
+                  sys.exit("::error::AndroidManifest.xml missing; not an APK?")
+              dex = [n for n in names if n.startswith("classes") and n.endswith(".dex")]
+              if not dex:
+                  sys.exit("::error::No classes*.dex found; not an APK?")
+          sha256 = hashlib.sha256(apk.read_bytes()).hexdigest()
+          # Fixed local name: the original filename is never used in commands.
+          shutil.copyfile(apk, "work/app.apk")
+          info = {"original_name": apk.name, "size_bytes": size, "sha256": sha256,
+                  "zip_entries": len(names), "dex_files": dex}
+          pathlib.Path("reports/apk-info.json").write_text(json.dumps(info, indent=2))
+          print(json.dumps(info, indent=2))
+          PY
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # Pinned versions from the official project releases. Downloaded tool
+      # hashes are recorded in the report; verifying them against a known
+      # checksum is a documented TODO (docs/SECURITY.md) -- do not invent one.
+      - name: Install JADX + APKTool (pinned versions)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tools
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            -o tools/jadx.zip \
+            "https://github.com/skylot/jadx/releases/download/v${JADX_VERSION}/jadx-${JADX_VERSION}.zip"
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            -o tools/apktool.jar \
+            "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar"
+          unzip -q tools/jadx.zip -d tools/jadx
+          chmod +x tools/jadx/bin/jadx
+          sha256sum tools/jadx.zip tools/apktool.jar | tee reports/tool-hashes.txt
+          tools/jadx/bin/jadx --version || true
+          java -jar tools/apktool.jar --version || true
+
+      # Each tool may partially fail on obfuscated/packed APKs; that is
+      # reported honestly instead of failing the whole run. Hard timeouts
+      # bound minute usage on hostile inputs.
+      - name: APKTool decode (resources + smali)
+        shell: bash
+        run: |
+          set +e
+          timeout 600 java -jar tools/apktool.jar d -f -o out/apktool work/app.apk \
+            > reports/apktool.log 2>&1
+          echo $? > reports/apktool.exit
+          tail -n 20 reports/apktool.log || true
+
+      - name: JADX decompile (Java-like source)
+        shell: bash
+        run: |
+          set +e
+          timeout 900 tools/jadx/bin/jadx -d out/jadx --show-bad-code work/app.apk \
+            > reports/jadx.log 2>&1
+          echo $? > reports/jadx.exit
+          tail -n 20 reports/jadx.log || true
+
+      - name: Summarize (manifest, permissions, counts; no secret values)
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re, shutil
+
+          R, out = pathlib.Path("reports"), pathlib.Path("out")
+          info = {}
+          try:
+              info = json.loads((R / "apk-info.json").read_text())
+          except Exception:
+              pass
+
+          manifest = None
+          for cand in (out / "apktool/AndroidManifest.xml",
+                       out / "jadx/resources/AndroidManifest.xml"):
+              if cand.is_file():
+                  manifest = cand
+                  shutil.copyfile(cand, R / "AndroidManifest.xml")
+                  break
+          apktool_yml = out / "apktool/apktool.yml"
+          if apktool_yml.is_file():
+              shutil.copyfile(apktool_yml, R / "apktool.yml")
+
+          permissions, package = [], None
+          if manifest:
+              text = manifest.read_text(errors="replace")
+              permissions = sorted(set(re.findall(
+                  r'uses-permission[^>]*android:name="([^"]+)"', text)))
+              m = re.search(r'<manifest[^>]*\bpackage="([^"]+)"', text)
+              package = m.group(1) if m else None
+
+          def count_files(p):
+              return sum(1 for f in p.rglob("*") if f.is_file()) if p.is_dir() else 0
+
+          def exit_code(name):
+              try:
+                  return int((R / name).read_text().strip())
+              except Exception:
+                  return None
+
+          lines = ["## APK static analysis summary", "",
+                   f"- File: `{info.get('original_name', '?')}` "
+                   f"({info.get('size_bytes', '?')} bytes)",
+                   f"- SHA-256: `{info.get('sha256', '?')}`",
+                   f"- Package: `{package or 'not decoded'}`",
+                   f"- DEX files: {', '.join(info.get('dex_files') or []) or '?'}",
+                   f"- APKTool exit: {exit_code('apktool.exit')}, "
+                   f"files: {count_files(out / 'apktool')}",
+                   f"- JADX exit: {exit_code('jadx.exit')}, "
+                   f"files: {count_files(out / 'jadx')}",
+                   "", "### Declared permissions", ""]
+          lines += [f"- `{p}`" for p in permissions] or ["- (none decoded)"]
+          lines += ["",
+                    "Static analysis only: the APK was not installed or executed, and no "
+                    "network target was scanned. Decompiled output is uploaded only when "
+                    "include_decompiled=true; it may contain third-party code and embedded "
+                    "secrets, so treat every artifact here as sensitive."]
+          summary = "\n".join(lines) + "\n"
+          (R / "SUMMARY.md").write_text(summary)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write(summary)
+          print(summary)
+          PY
+
+      - name: Upload report artifact (summary + manifest + logs)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-analysis-report-${{ github.run_id }}
+          path: reports/
+          if-no-files-found: warn
+          retention-days: 7
+
+      # Opt-in only: decompiled trees are large (free private artifact
+      # storage is 500 MB total) and sensitive. Shortest retention.
+      - name: Upload decompiled output (opt-in)
+        if: always() && env.INCLUDE_DECOMPILED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-decompiled-${{ github.run_id }}
+          path: out/
+          if-no-files-found: warn
+          retention-days: 3
+
+      - name: Gate (fail only if both tools produced nothing)
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          apktool_files=$(find out/apktool -type f 2>/dev/null | wc -l)
+          jadx_files=$(find out/jadx -type f 2>/dev/null | wc -l)
+          echo "apktool files: $apktool_files, jadx files: $jadx_files"
+          if [ "$apktool_files" -eq 0 ] && [ "$jadx_files" -eq 0 ]; then
+            echo "::error::Both APKTool and JADX produced no output; see logs in the report artifact."
+            exit 1
+          fi
+          if [ "$apktool_files" -eq 0 ] || [ "$jadx_files" -eq 0 ]; then
+            echo "::warning::One tool produced no output (partial analysis); see logs."
+          fi

@@ -1,0 +1,20 @@
+{
+  // MTP Sentinel AI — replace REPLACE_ME ids after creating resources on the SECOND Cloudflare account.
+  // Secrets (wrangler secret put): TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET, ADMIN_TELEGRAM_IDS,
+  // and optionally RUNNER_API_URL + RUNNER_API_SECRET for the isolated runner (absent = tools honestly unavailable).
+  // Storage falls back D1 -> KV -> Durable Object -> memory; file bytes go to R2, else KV, else Telegram file_id only.
+  "name": "mtp-sentinel-ai",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "ai": { "binding": "AI" },
+  "d1_databases": [{ "binding": "DB", "database_name": "mtp-sentinel", "database_id": "REPLACE_ME_D1_ID", "migrations_dir": "migrations" }],
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "mtp-sentinel-files" }],
+  "kv_namespaces": [{ "binding": "CACHE", "id": "76ba8165141a45b3b1e229a202618ad3" }],
+  "queues": {
+    "producers": [{ "binding": "JOBS", "queue": "mtp-sentinel-jobs" }],
+    "consumers": [{ "queue": "mtp-sentinel-jobs", "max_batch_size": 5, "max_retries": 3 }]
+  },
+  "durable_objects": { "bindings": [{ "name": "SESSION", "class_name": "SessionDO" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SessionDO"] }]
+}

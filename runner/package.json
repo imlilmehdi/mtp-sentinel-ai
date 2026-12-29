@@ -1,0 +1,1 @@
+{"dependencies":{"playwright":"1.49.1"},"description":"Isolated execution service for MTP Sentinel AI (allowlisted security/dev tools over authenticated HTTP)","engines":{"node":">=20"},"name":"mtp-sentinel-runner","private":true,"scripts":{"start":"node src/server.js","test":"node --test tests/*.test.js"},"type":"module","version":"0.1.0"}
